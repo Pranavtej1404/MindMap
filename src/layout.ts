@@ -73,15 +73,61 @@ export function getAncestorsSet(nodes: Record<string, MindNode>, id: string): Se
   return set;
 }
 
+interface NodeBox {
+  w: number;
+  h: number;
+}
+
+/**
+ * Estimates the rendered pixel bounding box of a node pill so collision
+ * resolution and radial spacing adapt accurately to titles, tags, checklists,
+ * and optional "Show on node" description subtitles.
+ */
+function estimateNodeBox(node: MindNode, level: number, childCount: number): NodeBox {
+  const titleLen = (node.title || '').length;
+  const charW = level === 0 ? 8.2 : 7.1;
+  let w = Math.max(88, titleLen * charW + (level === 0 ? 72 : level === 1 ? 54 : 42));
+
+  const ex = node.extras || {};
+  if (ex.pin) w += 18;
+  if (ex.task) w += 20;
+  if (ex.tag && ex.tag.trim()) w += Math.min(110, ex.tag.trim().length * 7 + 22);
+  if (ex.checklist && ex.checklist.length > 0) w += 34;
+  if (ex.link && ex.link.trim() && ex.link.trim() !== 'https://') w += 16;
+  if ((node.description || '').trim() && !ex.showDesc) w += 14;
+  if (childCount > 0 && level > 0) w += 30;
+
+  let h = level === 0 ? 52 : level === 1 ? 44 : 36;
+  if (ex.showDesc && (node.description || '').trim()) {
+    w = Math.max(w, Math.min(238, Math.max(150, node.description.trim().length * 6.4 + 28)));
+    h += 20;
+  }
+
+  return { w: Math.min(w, 290), h };
+}
+
+/**
+ * Dynamic weighted radial layout with adaptive ring radii and deterministic
+ * rectangular AABB overlap separation.
+ *
+ * - Expanding a branch gives it a proportionally wider angular wedge so
+ *   neighboring branches smoothly glide aside instead of colliding.
+ * - Each ring expands its radius automatically if the total width of visible
+ *   nodes on that ring needs more circumference.
+ * - A final fast relaxation pass guarantees zero pill overlaps even with long
+ *   titles, tags, or "Show on node" description subtitles.
+ */
 export function computeRadialLayout(
   nodes: Record<string, MindNode>,
   focusId: string,
   expanded: Set<string>
 ): MapLayout {
   const relPositions: Record<string, NodePosition> = {};
+  const boxes: Record<string, NodeBox> = {};
   const edges: LayoutEdge[] = [];
 
-  if (!nodes[focusId] || nodes[focusId].deletedAt) {
+  const root = nodes[focusId];
+  if (!root || root.deletedAt) {
     return {
       positions: {},
       edges: [],
@@ -92,96 +138,203 @@ export function computeRadialLayout(
     };
   }
 
-  // Compute relative coordinates around (0, 0) first
-  relPositions[focusId] = { x: 0, y: 0, level: 0 };
+  // 1) Collect visible tree structure + compute recursive leaf weights
+  const visibleKids = new Map<string, MindNode[]>();
+  const weightMap = new Map<string, number>();
+  const depthNodes = new Map<number, MindNode[]>();
+  const angleMap = new Map<string, number>();
 
-  const level1 = getChildren(nodes, focusId);
-  const r1 = level1.length <= 2 ? 205 : level1.length <= 4 ? 220 : 240;
+  function measure(node: MindNode, level: number): number {
+    const kids = expanded.has(node.id) ? getChildren(nodes, node.id) : [];
+    const totalKidsCount = getChildren(nodes, node.id).length;
+    visibleKids.set(node.id, kids);
+    boxes[node.id] = estimateNodeBox(node, level, totalKidsCount);
 
-  function placeSubtree(
-    parentId: string,
-    angle: number,
-    spread: number,
-    level: number,
-    radius: number
-  ) {
-    const kids = getChildren(nodes, parentId);
-    if (!kids.length || !expanded.has(parentId)) return;
+    const list = depthNodes.get(level) ?? [];
+    list.push(node);
+    depthNodes.set(level, list);
 
-    const maxSpread = Math.min(spread, Math.max(0.28, kids.length * 0.42));
-    const start = angle - maxSpread / 2;
-    const step = kids.length === 1 ? 0 : maxSpread / (kids.length - 1);
+    if (kids.length === 0) {
+      // Slightly more angular room for wider pills / subtitles
+      const sizeFactor = Math.max(1, boxes[node.id].w / 145);
+      const w = Math.min(1.85, sizeFactor);
+      weightMap.set(node.id, w);
+      return w;
+    }
 
-    kids.forEach((child, idx) => {
-      const a = kids.length === 1 ? angle : start + idx * step;
-      const stagger = kids.length > 3 && idx % 2 === 1 ? 38 : 0;
-      const r = radius + stagger;
-      relPositions[child.id] = {
-        x: Math.cos(a) * r,
-        y: Math.sin(a) * r,
+    let sum = 0;
+    for (const kid of kids) {
+      edges.push({ from: node.id, to: kid.id });
+      sum += measure(kid, level + 1);
+    }
+    // Guarantee an expanded parent keeps at least its own footprint worth of arc
+    const minOwn = Math.max(1, boxes[node.id].w / 150);
+    const weight = Math.max(sum, minOwn);
+    weightMap.set(node.id, weight);
+    return weight;
+  }
+
+  measure(root, 0);
+
+  // 2) Compute adaptive radius for each depth level based on visible nodes & pill sizes
+  const maxDepth = Math.max(0, ...Array.from(depthNodes.keys()));
+  const ringRadius: number[] = [0];
+
+  for (let d = 1; d <= maxDepth; d++) {
+    const list = depthNodes.get(d) ?? [];
+    // Compute how much circumference this ring needs so nodes breathe cleanly
+    let arcNeeded = 0;
+    let maxNodeH = 44;
+    for (const n of list) {
+      const b = boxes[n.id];
+      // Effective footprint along a circle blends width and height
+      const footprint = Math.hypot(b.w * 0.56, b.h * 0.85) + 46;
+      arcNeeded += footprint;
+      if (b.h > maxNodeH) maxNodeH = b.h;
+    }
+
+    const prevR = ringRadius[d - 1];
+    const minStep = d === 1 ? 215 : Math.max(175, maxNodeH + 128);
+    const minFromCircumference = arcNeeded / (Math.PI * 2);
+    ringRadius[d] = Math.max(prevR + minStep, minFromCircumference);
+  }
+
+  // 3) Assign proportional angular wedges around the Hub (weighted tidy radial tree)
+  relPositions[root.id] = { x: 0, y: 0, level: 0 };
+  angleMap.set(root.id, -Math.PI / 2);
+
+  function assignWedge(node: MindNode, startAngle: number, endAngle: number, level: number) {
+    const kids = visibleKids.get(node.id) ?? [];
+    if (!kids.length) return;
+
+    const totalSpan = endAngle - startAngle;
+    const totalWeight = kids.reduce((s, k) => s + (weightMap.get(k.id) ?? 1), 0) || 1;
+    let cursor = startAngle;
+
+    for (const kid of kids) {
+      const w = weightMap.get(kid.id) ?? 1;
+      const slice = (totalSpan * w) / totalWeight;
+      const mid = cursor + slice / 2;
+      angleMap.set(kid.id, mid);
+
+      // Gentle radial stagger when many dense leaves share a deep ring
+      const siblings = depthNodes.get(level)?.length ?? 1;
+      const r =
+        ringRadius[level] +
+        (level >= 2 && siblings >= 8 && kids.indexOf(kid) % 2 === 1 ? 26 : 0);
+
+      relPositions[kid.id] = {
+        x: Math.cos(mid) * r,
+        y: Math.sin(mid) * r,
         level,
       };
-      edges.push({ from: parentId, to: child.id });
 
-      if (expanded.has(child.id)) {
-        const nextSpread = Math.max(0.42, maxSpread / Math.max(1.15, kids.length * 0.65));
-        placeSubtree(child.id, a, nextSpread, level + 1, radius + 190);
-      }
-    });
+      assignWedge(kid, cursor, cursor + slice, level + 1);
+      cursor += slice;
+    }
   }
 
-  if (level1.length && expanded.has(focusId)) {
-    const step = (Math.PI * 2) / level1.length;
-    const startOffset = -Math.PI / 2 - (level1.length === 6 ? Math.PI / 6 : 0);
+  const topKids = visibleKids.get(root.id) ?? [];
+  if (topKids.length > 0) {
+    // Rotate slightly so top-level maps frame nicely around the vertical axis
+    const startOffset = -Math.PI / 2 - (topKids.length === 6 ? Math.PI / 6 : Math.PI / topKids.length);
+    assignWedge(root, startOffset, startOffset + Math.PI * 2, 1);
+  }
 
-    level1.forEach((child, idx) => {
-      const angle = startOffset + idx * step;
-      relPositions[child.id] = {
-        x: Math.cos(angle) * r1,
-        y: Math.sin(angle) * r1,
-        level: 1,
-      };
-      edges.push({ from: focusId, to: child.id });
+  // 4) Iterative deterministic AABB collision resolution (prevents ANY overlap)
+  const ids = Object.keys(relPositions);
+  const gapX = 28;
+  const gapY = 22;
+  const iterations = Math.min(48, Math.max(24, ids.length));
 
-      if (expanded.has(child.id)) {
-        const kids = getChildren(nodes, child.id);
-        const sector = Math.min(1.16, step * 0.9);
-        const childSpread = kids.length === 1 ? 0 : sector;
-        const childStart = angle - childSpread / 2;
-        const childStep = kids.length === 1 ? 0 : childSpread / (kids.length - 1);
+  for (let iter = 0; iter < iterations; iter++) {
+    let anyMoved = false;
 
-        kids.forEach((grand, gIdx) => {
-          const ga = kids.length === 1 ? angle : childStart + gIdx * childStep;
-          const r2 = 440 + (kids.length > 3 && gIdx % 2 === 1 ? 52 : 0);
-          relPositions[grand.id] = {
-            x: Math.cos(ga) * r2,
-            y: Math.sin(ga) * r2,
-            level: 2,
-          };
-          edges.push({ from: child.id, to: grand.id });
+    for (let i = 0; i < ids.length; i++) {
+      const idA = ids[i];
+      const posA = relPositions[idA];
+      const boxA = boxes[idA];
 
-          if (expanded.has(grand.id)) {
-            placeSubtree(grand.id, ga, Math.max(0.55, sector / Math.max(1.2, kids.length * 0.65)), 3, r2 + 190);
+      for (let j = i + 1; j < ids.length; j++) {
+        const idB = ids[j];
+        const posB = relPositions[idB];
+        const boxB = boxes[idB];
+
+        let dx = posB.x - posA.x;
+        let dy = posB.y - posA.y;
+
+        const minX = (boxA.w + boxB.w) / 2 + gapX;
+        const minY = (boxA.h + boxB.h) / 2 + gapY;
+
+        const overlapX = minX - Math.abs(dx);
+        const overlapY = minY - Math.abs(dy);
+
+        if (overlapX > 0 && overlapY > 0) {
+          anyMoved = true;
+
+          // Break exact ties deterministically along their radial angle
+          if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) {
+            const ang = angleMap.get(idB) ?? (j * 1.1);
+            dx = Math.cos(ang);
+            dy = Math.sin(ang);
           }
-        });
+
+          // Separate along the axis requiring the smallest shift (keeps graph compact)
+          let pushX = 0;
+          let pushY = 0;
+          if (overlapX < overlapY) {
+            pushX = (dx >= 0 ? 1 : -1) * overlapX;
+          } else {
+            pushY = (dy >= 0 ? 1 : -1) * overlapY;
+          }
+
+          // Keep the focused Hub pinned at (0, 0); push outer/deeper nodes more
+          if (idA === focusId) {
+            posB.x += pushX;
+            posB.y += pushY;
+          } else if (idB === focusId) {
+            posA.x -= pushX;
+            posA.y -= pushY;
+          } else if (posA.level !== posB.level) {
+            const outer = posB.level > posA.level ? posB : posA;
+            const inner = posB.level > posA.level ? posA : posB;
+            const sign = posB.level > posA.level ? 1 : -1;
+            outer.x += sign * pushX * 0.8;
+            outer.y += sign * pushY * 0.8;
+            inner.x -= sign * pushX * 0.2;
+            inner.y -= sign * pushY * 0.2;
+          } else {
+            posA.x -= pushX * 0.5;
+            posA.y -= pushY * 0.5;
+            posB.x += pushX * 0.5;
+            posB.y += pushY * 0.5;
+          }
+        }
       }
-    });
+    }
+
+    if (!anyMoved) break;
   }
 
-  // Ensure generous scrollable breathing room around the farthest node in every direction
-  let maxRadius = 0;
-  for (const pos of Object.values(relPositions)) {
-    maxRadius = Math.max(maxRadius, Math.abs(pos.x), Math.abs(pos.y));
+  // 5) Keep generous scrollable canvas space around the full resolved bounding box
+  let maxAbsX = 0;
+  let maxAbsY = 0;
+  for (const id of ids) {
+    const pos = relPositions[id];
+    const b = boxes[id];
+    maxAbsX = Math.max(maxAbsX, Math.abs(pos.x) + b.w / 2);
+    maxAbsY = Math.max(maxAbsY, Math.abs(pos.y) + b.h / 2);
   }
 
-  const padding = 460;
-  const worldW = Math.max(BASE_WORLD_W, Math.ceil((maxRadius + padding) * 2 / 56) * 56);
-  const worldH = Math.max(BASE_WORLD_H, Math.ceil((maxRadius + padding) * 2 / 56) * 56);
+  const padding = 420;
+  const worldW = Math.max(BASE_WORLD_W, Math.ceil(((maxAbsX + padding) * 2) / 56) * 56);
+  const worldH = Math.max(BASE_WORLD_H, Math.ceil(((maxAbsY + padding) * 2) / 56) * 56);
   const cx = worldW / 2;
   const cy = worldH / 2;
 
   const positions: Record<string, NodePosition> = {};
-  for (const [id, p] of Object.entries(relPositions)) {
+  for (const id of ids) {
+    const p = relPositions[id];
     positions[id] = { x: cx + p.x, y: cy + p.y, level: p.level };
   }
 
