@@ -29,7 +29,8 @@ interface NodeInspectorProps {
   onToggleExpand: (id: string) => void;
   onFocusNode: (id: string) => void;
   onSelectNode: (id: string) => void;
-  onToggleCrossLink: (fromId: string, toId: string) => void;
+  onToggleCrossLink: (fromId: string, toId: string, note?: string) => void;
+  onUpdateCrossLinkNote: (fromId: string, toId: string, note: string) => void;
   onMoveNode: (id: string, newParentId: string) => void;
 }
 
@@ -46,11 +47,13 @@ export function NodeInspector({
   onFocusNode,
   onSelectNode,
   onToggleCrossLink,
+  onUpdateCrossLinkNote,
   onMoveNode,
 }: NodeInspectorProps) {
   const [childTitle, setChildTitle] = useState('');
   const [newCheckItem, setNewCheckItem] = useState('');
   const [linkTarget, setLinkTarget] = useState('');
+  const [linkNote, setLinkNote] = useState('');
   const [showMove, setShowMove] = useState(false);
 
   const node = nodes[selectedId] && !nodes[selectedId].deletedAt ? nodes[selectedId] : nodes[ROOT_ID];
@@ -373,59 +376,95 @@ export function NodeInspector({
             Cross-map links
           </div>
           {(node.links || []).length > 0 && (
-            <div className="space-y-1.5">
+            <div className="space-y-2">
               {node.links
                 .map((lid) => nodes[lid])
                 .filter((t): t is MindNode => Boolean(t && !t.deletedAt))
-                .map((target) => (
-                  <div
-                    key={target.id}
-                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-black border border-[#172338]"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onSelectNode(target.id)}
-                      className="flex-1 min-w-0 text-left text-xs text-[#dbeafe] hover:text-[#93c5fd] truncate cursor-pointer"
+                .map((target) => {
+                  const currentNote = ex.linkNotes?.[target.id] ?? '';
+                  return (
+                    <div
+                      key={target.id}
+                      className="p-2.5 rounded-xl bg-black border border-[#172338] space-y-1.5"
                     >
-                      {target.title}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onToggleCrossLink(node.id, target.id)}
-                      className="text-[#4c6282] hover:text-[#93c5fd] cursor-pointer px-1 text-xs"
-                      title="Remove link"
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onSelectNode(target.id)}
+                          className="flex-1 min-w-0 text-left text-xs font-medium text-[#dbeafe] hover:text-[#93c5fd] truncate cursor-pointer"
+                        >
+                          {target.title}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onToggleCrossLink(node.id, target.id)}
+                          className="text-[#4c6282] hover:text-[#93c5fd] cursor-pointer px-1 text-xs"
+                          title="Remove link"
+                        >
+                          ×
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        value={currentNote}
+                        maxLength={80}
+                        placeholder="Add link description…"
+                        onChange={(e) =>
+                          onUpdateCrossLinkNote(node.id, target.id, e.target.value)
+                        }
+                        className="w-full px-2 py-1 text-[11px] rounded-lg bg-[#050a14] border border-[#142238] text-[#93c5fd] placeholder-[#4c6282] focus:outline-none focus:border-[#3b82f6] transition-colors"
+                      />
+                    </div>
+                  );
+                })}
             </div>
           )}
-          <div className="flex gap-2">
-            <select
-              value={linkTarget}
-              onChange={(e) => setLinkTarget(e.target.value)}
-              className="flex-1 min-w-0 px-2.5 py-1.5 text-xs rounded-xl bg-black border border-[#172338] text-[#bfdbfe] focus:outline-none focus:border-[#60a5fa]"
-            >
-              <option value="">Link to another node…</option>
-              {linkCandidates.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.title}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              disabled={!linkTarget}
-              onClick={() => {
-                if (!linkTarget) return;
-                onToggleCrossLink(node.id, linkTarget);
-                setLinkTarget('');
-              }}
-              className="px-2.5 py-1.5 text-xs rounded-xl bg-[#0b1526] text-[#bfdbfe] border border-[#1f3459] disabled:opacity-40 cursor-pointer"
-            >
-              Link
-            </button>
+          <div className="space-y-1.5">
+            <div className="flex gap-2">
+              <select
+                value={linkTarget}
+                onChange={(e) => setLinkTarget(e.target.value)}
+                className="flex-1 min-w-0 px-2.5 py-1.5 text-xs rounded-xl bg-black border border-[#172338] text-[#bfdbfe] focus:outline-none focus:border-[#60a5fa]"
+              >
+                <option value="">Link to another node…</option>
+                {linkCandidates.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.title}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={!linkTarget}
+                onClick={() => {
+                  if (!linkTarget) return;
+                  onToggleCrossLink(node.id, linkTarget, linkNote.trim() || undefined);
+                  setLinkTarget('');
+                  setLinkNote('');
+                }}
+                className="px-2.5 py-1.5 text-xs rounded-xl bg-[#0b1526] text-[#bfdbfe] border border-[#1f3459] disabled:opacity-40 cursor-pointer"
+              >
+                Link
+              </button>
+            </div>
+            {linkTarget && (
+              <input
+                type="text"
+                value={linkNote}
+                maxLength={80}
+                onChange={(e) => setLinkNote(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && linkTarget) {
+                    e.preventDefault();
+                    onToggleCrossLink(node.id, linkTarget, linkNote.trim() || undefined);
+                    setLinkTarget('');
+                    setLinkNote('');
+                  }
+                }}
+                placeholder="Link description (optional)…"
+                className="feature-in w-full px-2.5 py-1.5 text-xs rounded-xl bg-black border border-[#172338] text-[#93c5fd] placeholder-[#4c6282] focus:outline-none focus:border-[#60a5fa]"
+              />
+            )}
           </div>
         </div>
 

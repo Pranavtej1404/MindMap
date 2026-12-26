@@ -68,8 +68,10 @@ interface EdgeEntry {
 
 interface CrossLinkEntry {
   el: SVGPathElement;
+  labelEl: HTMLButtonElement | null;
   from: string;
   to: string;
+  note: string;
 }
 
 function escapeHtml(str: string): string {
@@ -164,6 +166,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
   const gCrossRef = useRef<SVGGElement | null>(null);
   const gLinesRef = useRef<SVGGElement | null>(null);
   const gParticlesRef = useRef<SVGGElement | null>(null);
+  const crossLabelLayerRef = useRef<HTMLDivElement | null>(null);
   const nodeLayerRef = useRef<HTMLDivElement | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
 
@@ -267,6 +270,15 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       return;
     }
     tt.innerHTML = `<div class="text-xs font-semibold text-[#eff6ff] mb-0.5">${escapeHtml(node.title)}</div><div class="text-xs text-[#93c5fd]/85 leading-relaxed">${escapeHtml(desc)}</div>`;
+    tt.style.left = `${Math.min(window.innerWidth - 260, Math.max(12, clientX + 14))}px`;
+    tt.style.top = `${Math.min(window.innerHeight - 120, Math.max(12, clientY + 14))}px`;
+    tt.style.opacity = '1';
+  }
+
+  function showCustomTooltip(title: string, body: string, clientX: number, clientY: number) {
+    const tt = tooltipRef.current;
+    if (!tt || !body.trim()) return;
+    tt.innerHTML = `<div class="text-xs font-semibold text-[#eff6ff] mb-0.5">${escapeHtml(title)}</div><div class="text-xs text-[#93c5fd]/85 leading-relaxed">${escapeHtml(body)}</div>`;
     tt.style.left = `${Math.min(window.innerWidth - 260, Math.max(12, clientX + 14))}px`;
     tt.style.top = `${Math.min(window.innerHeight - 120, Math.max(12, clientY + 14))}px`;
     tt.style.opacity = '1';
@@ -528,6 +540,13 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
           'd',
           `M ${n1.x.toFixed(1)} ${n1.y.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${n2.x.toFixed(1)} ${n2.y.toFixed(1)}`
         );
+        if (cl.labelEl) {
+          // Quadratic Bezier midpoint at t = 0.5
+          const lx = 0.25 * n1.x + 0.5 * mx + 0.25 * n2.x;
+          const ly = 0.25 * n1.y + 0.5 * my + 0.25 * n2.y;
+          cl.labelEl.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0) translate(-50%, -50%)`;
+          cl.labelEl.style.opacity = Math.min(n1.opacity, n2.opacity).toFixed(3);
+        }
       }
 
       for (const id of toDelete) {
@@ -750,9 +769,11 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       if (!edgeSeen.has(key)) ep.removing = true;
     });
 
-    // Cross-links
+    // Cross-links (with optional description pills positioned along the curve midpoint)
     crossLinksRef.current = [];
     gCross.innerHTML = '';
+    const crossLabelLayer = crossLabelLayerRef.current;
+    if (crossLabelLayer) crossLabelLayer.innerHTML = '';
     if (showCrossLinks) {
       const drawn = new Set<string>();
       for (const id of Object.keys(positions)) {
@@ -763,13 +784,61 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
           const key = [id, tid].sort().join('::');
           if (drawn.has(key)) continue;
           drawn.add(key);
+
+          const targetNode = nodes[tid];
+          const note = (
+            node.extras?.linkNotes?.[tid] ||
+            targetNode?.extras?.linkNotes?.[id] ||
+            ''
+          ).trim();
+
           const cl = document.createElementNS(SVG_NS, 'path');
           cl.setAttribute('fill', 'none');
-          cl.setAttribute('stroke', '#3b64a3');
-          cl.setAttribute('stroke-width', '1.2');
+          cl.setAttribute('stroke', note ? '#5386d4' : '#3b64a3');
+          cl.setAttribute('stroke-width', note ? '1.45' : '1.2');
           cl.setAttribute('class', 'cross-link-line');
           gCross.appendChild(cl);
-          crossLinksRef.current.push({ el: cl, from: id, to: tid });
+
+          let labelEl: HTMLButtonElement | null = null;
+          if (note && crossLabelLayer) {
+            labelEl = document.createElement('button');
+            labelEl.type = 'button';
+            labelEl.className =
+              'absolute left-0 top-0 max-w-[170px] truncate px-2 py-0.5 rounded-full bg-[#040914]/95 border border-[#1f3b6b] hover:border-[#60a5fa] text-[11px] font-medium text-[#93c5fd] shadow-[0_0_12px_rgba(37,99,235,0.18)] cursor-pointer transition-colors whitespace-nowrap';
+            labelEl.textContent = note;
+            labelEl.style.zIndex = '6';
+            labelEl.onmouseenter = (ev) => {
+              cl.setAttribute('stroke', '#93c5fd');
+              cl.setAttribute('stroke-width', '2.1');
+              showCustomTooltip(
+                `${node.title} ⇄ ${targetNode?.title ?? ''}`,
+                note,
+                ev.clientX,
+                ev.clientY
+              );
+            };
+            labelEl.onmousemove = (ev) => {
+              showCustomTooltip(
+                `${node.title} ⇄ ${targetNode?.title ?? ''}`,
+                note,
+                ev.clientX,
+                ev.clientY
+              );
+            };
+            labelEl.onmouseleave = () => {
+              cl.setAttribute('stroke', '#5386d4');
+              cl.setAttribute('stroke-width', '1.45');
+              hideTooltip();
+            };
+            labelEl.onclick = (ev) => {
+              ev.stopPropagation();
+              hideTooltip();
+              onSelectRef.current(id, false);
+            };
+            crossLabelLayer.appendChild(labelEl);
+          }
+
+          crossLinksRef.current.push({ el: cl, labelEl, from: id, to: tid, note });
         }
       }
     }
@@ -813,6 +882,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
               <g ref={gLinesRef} />
               <g ref={gParticlesRef} />
             </svg>
+            <div ref={crossLabelLayerRef} className="absolute inset-0 pointer-events-none [&>button]:pointer-events-auto" />
             <div ref={nodeLayerRef} className="absolute inset-0" />
           </div>
         </div>

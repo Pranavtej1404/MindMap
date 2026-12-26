@@ -20,7 +20,7 @@ export function createStarterNodes(): Record<string, MindNode> {
       title: 'Projects',
       description: 'Active builds, side experiments, and ideas to ship.',
       links: ['learning'],
-      extras: { tag: 'Active' },
+      extras: { tag: 'Active', linkNotes: { learning: 'Applied research' } },
       sortOrder: 1,
     },
     {
@@ -33,6 +33,7 @@ export function createStarterNodes(): Record<string, MindNode> {
         pin: true,
         tag: 'WIP',
         showDesc: true,
+        linkNotes: { 'l-sync': 'Powers offline sync' },
         checklist: [
           { id: 'ck-1', text: 'True-black AMOLED theme', done: true },
           { id: 'ck-2', text: '4-way scrollable mobile map', done: true },

@@ -11,6 +11,8 @@ export interface NodeExtras {
   checklist?: ChecklistItem[];
   link?: string;
   showDesc?: boolean;
+  /** Optional descriptions for outgoing cross-map links, keyed by target node ID */
+  linkNotes?: Record<string, string>;
 }
 
 export interface MindNode {

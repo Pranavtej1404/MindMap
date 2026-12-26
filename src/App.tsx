@@ -330,16 +330,39 @@ export function App() {
   );
 
   const handleToggleCrossLink = useCallback(
-    (fromId: string, toId: string) => {
+    (fromId: string, toId: string, note?: string) => {
       const from = nodesRef.current[fromId];
       if (!from || fromId === toId) return;
       const curLinks = Array.isArray(from.links) ? from.links : [];
       const exists = curLinks.includes(toId);
       const nextLinks = exists ? curLinks.filter((x) => x !== toId) : [...curLinks, toId];
-      handleUpdateNode(fromId, { links: nextLinks });
+      const nextLinkNotes = { ...(from.extras?.linkNotes || {}) };
+      if (exists) {
+        delete nextLinkNotes[toId];
+      } else if (note && note.trim()) {
+        nextLinkNotes[toId] = note.trim();
+      }
+      handleUpdateNode(fromId, {
+        links: nextLinks,
+        extras: { ...from.extras, linkNotes: nextLinkNotes },
+      });
       showToast(exists ? 'Link removed' : 'Cross-link added');
     },
     [handleUpdateNode, showToast]
+  );
+
+  const handleUpdateCrossLinkNote = useCallback(
+    (fromId: string, toId: string, note: string) => {
+      const from = nodesRef.current[fromId];
+      if (!from) return;
+      const nextLinkNotes = { ...(from.extras?.linkNotes || {}) };
+      if (note.trim()) nextLinkNotes[toId] = note;
+      else delete nextLinkNotes[toId];
+      handleUpdateNode(fromId, {
+        extras: { ...from.extras, linkNotes: nextLinkNotes },
+      });
+    },
+    [handleUpdateNode]
   );
 
   const handleToggleExpand = useCallback((id: string) => {
@@ -716,6 +739,7 @@ export function App() {
               onFocusNode={handleFocusNode}
               onSelectNode={handleJumpTo}
               onToggleCrossLink={handleToggleCrossLink}
+              onUpdateCrossLinkNote={handleUpdateCrossLinkNote}
               onMoveNode={handleMoveNode}
             />
           </aside>
@@ -750,6 +774,7 @@ export function App() {
                   setMobileSheetOpen(false);
                 }}
                 onToggleCrossLink={handleToggleCrossLink}
+                onUpdateCrossLinkNote={handleUpdateCrossLinkNote}
                 onMoveNode={handleMoveNode}
               />
             </div>
