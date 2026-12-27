@@ -176,30 +176,29 @@ export function computeRadialLayout(
 
   measure(root, 0);
 
-  // 2) Compute adaptive radius for each depth level based on visible nodes & pill sizes
+  // 2) Compute compact adaptive radius for each depth level
   const maxDepth = Math.max(0, ...Array.from(depthNodes.keys()));
   const ringRadius: number[] = [0];
 
   for (let d = 1; d <= maxDepth; d++) {
     const list = depthNodes.get(d) ?? [];
-    // Compute how much circumference this ring needs so nodes breathe cleanly
     let arcNeeded = 0;
-    let maxNodeH = 44;
+    let maxNodeH = 38;
     for (const n of list) {
       const b = boxes[n.id];
-      // Effective footprint along a circle blends width and height
-      const footprint = Math.hypot(b.w * 0.56, b.h * 0.85) + 46;
+      const footprint = Math.hypot(b.w * 0.36, b.h * 0.56) + 14;
       arcNeeded += footprint;
       if (b.h > maxNodeH) maxNodeH = b.h;
     }
 
     const prevR = ringRadius[d - 1];
-    const minStep = d === 1 ? 215 : Math.max(175, maxNodeH + 128);
-    const minFromCircumference = arcNeeded / (Math.PI * 2);
-    ringRadius[d] = Math.max(prevR + minStep, minFromCircumference);
+    const minStep = d === 1 ? 150 : Math.max(108, maxNodeH + 68);
+    // Keep rings compact; let collision separation gently nudge only where needed
+    const minFromCircumference = (arcNeeded / (Math.PI * 2)) * 0.78;
+    ringRadius[d] = Math.max(prevR + minStep, Math.min(prevR + minStep + 140, minFromCircumference));
   }
 
-  // 3) Assign proportional angular wedges around the Hub (weighted tidy radial tree)
+  // 3) Assign proportional angular wedges around the Hub, keeping children snugly anchored to parents
   relPositions[root.id] = { x: 0, y: 0, level: 0 };
   angleMap.set(root.id, -Math.PI / 2);
 
@@ -209,25 +208,40 @@ export function computeRadialLayout(
 
     const totalSpan = endAngle - startAngle;
     const totalWeight = kids.reduce((s, k) => s + (weightMap.get(k.id) ?? 1), 0) || 1;
+    const parentPos = relPositions[node.id];
+    const parentBox = boxes[node.id];
     let cursor = startAngle;
 
-    for (const kid of kids) {
+    for (let idx = 0; idx < kids.length; idx++) {
+      const kid = kids[idx];
       const w = weightMap.get(kid.id) ?? 1;
       const slice = (totalSpan * w) / totalWeight;
       const mid = cursor + slice / 2;
       angleMap.set(kid.id, mid);
 
-      // Gentle radial stagger when many dense leaves share a deep ring
-      const siblings = depthNodes.get(level)?.length ?? 1;
-      const r =
-        ringRadius[level] +
-        (level >= 2 && siblings >= 8 && kids.indexOf(kid) % 2 === 1 ? 26 : 0);
-
-      relPositions[kid.id] = {
-        x: Math.cos(mid) * r,
-        y: Math.sin(mid) * r,
-        level,
-      };
+      if (level === 1) {
+        const r = ringRadius[1];
+        relPositions[kid.id] = {
+          x: Math.cos(mid) * r,
+          y: Math.sin(mid) * r,
+          level,
+        };
+      } else {
+        // Place children directly close to their own parent rather than a distant global ring
+        const kidBox = boxes[kid.id];
+        const baseStep = Math.max(
+          92,
+          Math.min(138, (parentBox.w + kidBox.w) * 0.22 + 52)
+        );
+        // Tiny alternating stagger only when a parent has 4+ direct children
+        const stagger = kids.length >= 4 && idx % 2 === 1 ? 26 : 0;
+        const step = baseStep + stagger;
+        relPositions[kid.id] = {
+          x: parentPos.x + Math.cos(mid) * step,
+          y: parentPos.y + Math.sin(mid) * step,
+          level,
+        };
+      }
 
       assignWedge(kid, cursor, cursor + slice, level + 1);
       cursor += slice;
@@ -236,16 +250,15 @@ export function computeRadialLayout(
 
   const topKids = visibleKids.get(root.id) ?? [];
   if (topKids.length > 0) {
-    // Rotate slightly so top-level maps frame nicely around the vertical axis
     const startOffset = -Math.PI / 2 - (topKids.length === 6 ? Math.PI / 6 : Math.PI / topKids.length);
     assignWedge(root, startOffset, startOffset + Math.PI * 2, 1);
   }
 
-  // 4) Iterative deterministic AABB collision resolution (prevents ANY overlap)
+  // 4) Iterative deterministic AABB collision resolution (tight breathing room, zero overlaps)
   const ids = Object.keys(relPositions);
-  const gapX = 28;
-  const gapY = 22;
-  const iterations = Math.min(48, Math.max(24, ids.length));
+  const gapX = 16;
+  const gapY = 12;
+  const iterations = Math.min(180, Math.max(64, ids.length * 2));
 
   for (let iter = 0; iter < iterations; iter++) {
     let anyMoved = false;
