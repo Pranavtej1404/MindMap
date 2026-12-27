@@ -3,6 +3,7 @@ import {
   useEffect,
   useImperativeHandle,
   useRef,
+  useState,
 } from 'react';
 import {
   BASE_CX,
@@ -194,6 +195,12 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
   const edgePathsRef = useRef<Map<string, EdgeEntry>>(new Map());
   const crossLinksRef = useRef<CrossLinkEntry[]>([]);
   const particleElsRef = useRef<SVGCircleElement[]>([]);
+  // Temporary per-session drag offsets (never saved to localStorage or Supabase)
+  const tempOffsetsRef = useRef<Map<string, { dx: number; dy: number }>>(new Map());
+  const basePositionsRef = useRef<Record<string, NodePosition>>({});
+  const draggedNodeRef = useRef<string | null>(null);
+  const suppressClickIdRef = useRef<string | null>(null);
+  const [tempMovedCount, setTempMovedCount] = useState(0);
   const animStartRef = useRef(0);
   const phaseRef = useRef(0);
   const rafRef = useRef<number | null>(null);
@@ -613,8 +620,13 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
 
     const seen = new Set<string>();
     const positions: Record<string, NodePosition> = layout.positions;
+    basePositionsRef.current = positions;
 
-    for (const [id, pos] of Object.entries(positions)) {
+    for (const [id, basePos] of Object.entries(positions)) {
+      const offset = tempOffsetsRef.current.get(id);
+      const pos: NodePosition = offset
+        ? { x: basePos.x + offset.dx, y: basePos.y + offset.dy, level: basePos.level }
+        : basePos;
       seen.add(id);
       const node = nodes[id];
       if (!node) continue;
@@ -623,7 +635,8 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       if (!an) {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'canvas-node cursor-pointer bg-transparent border-0 p-0 focus:outline-none';
+        btn.className = 'canvas-node cursor-grab active:cursor-grabbing bg-transparent border-0 p-0 focus:outline-none';
+        btn.style.touchAction = 'none';
         let sx = layout.cx;
         let sy = layout.cy;
         const pAn = node.parentId ? animNodesRef.current.get(node.parentId) : undefined;
@@ -654,13 +667,92 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
           removing: false,
         };
 
+        // Temporary drag-to-place (in-memory only; resets on refresh/restart)
+        let pointerActive = false;
+        let didDrag = false;
+        let dragStartX = 0;
+        let dragStartY = 0;
+        let startDx = 0;
+        let startDy = 0;
+        let activePointerId = -1;
+
+        btn.onpointerdown = (ev) => {
+          if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+          ev.stopPropagation();
+          pointerActive = true;
+          didDrag = false;
+          activePointerId = ev.pointerId;
+          dragStartX = ev.clientX;
+          dragStartY = ev.clientY;
+          const existingOffset = tempOffsetsRef.current.get(id) ?? { dx: 0, dy: 0 };
+          startDx = existingOffset.dx;
+          startDy = existingOffset.dy;
+          btn.setPointerCapture(ev.pointerId);
+        };
+
+        btn.onpointermove = (ev) => {
+          if (!pointerActive || ev.pointerId !== activePointerId) return;
+          const screenDx = ev.clientX - dragStartX;
+          const screenDy = ev.clientY - dragStartY;
+          if (!didDrag) {
+            if (Math.hypot(screenDx, screenDy) < 6) return;
+            didDrag = true;
+            draggedNodeRef.current = id;
+            hideTooltip();
+            btn.style.zIndex = '30';
+          }
+          ev.stopPropagation();
+          const base = basePositionsRef.current[id];
+          const curAn = animNodesRef.current.get(id);
+          if (!base || !curAn) return;
+
+          const worldDx = startDx + screenDx / zoomRef.current;
+          const worldDy = startDy + screenDy / zoomRef.current;
+          tempOffsetsRef.current.set(id, { dx: worldDx, dy: worldDy });
+
+          const nx = base.x + worldDx;
+          const ny = base.y + worldDy;
+          curAn.x = nx;
+          curAn.y = ny;
+          curAn.sx = nx;
+          curAn.sy = ny;
+          curAn.tx = nx;
+          curAn.ty = ny;
+        };
+
+        const finishNodeDrag = (ev: PointerEvent) => {
+          if (!pointerActive || ev.pointerId !== activePointerId) return;
+          pointerActive = false;
+          if (btn.hasPointerCapture(ev.pointerId)) {
+            btn.releasePointerCapture(ev.pointerId);
+          }
+          if (didDrag) {
+            didDrag = false;
+            draggedNodeRef.current = null;
+            suppressClickIdRef.current = id;
+            const curAn = animNodesRef.current.get(id);
+            if (curAn) {
+              btn.style.zIndex = curAn.level === 0 ? '12' : curAn.level === 1 ? '10' : '8';
+            }
+            setTempMovedCount(tempOffsetsRef.current.size);
+            window.setTimeout(() => {
+              if (suppressClickIdRef.current === id) suppressClickIdRef.current = null;
+            }, 60);
+          }
+        };
+
+        btn.onpointerup = finishNodeDrag;
+        btn.onpointercancel = finishNodeDrag;
+
         btn.onmouseenter = (ev) => {
+          if (draggedNodeRef.current) return;
           hoveredRef.current = id;
           applyHighlight();
           const current = nodesRef.current[id];
           if (current) showTooltip(current, ev.clientX, ev.clientY);
         };
         btn.onmousemove = (ev) => {
+          if (draggedNodeRef.current) return;
           if (hoveredRef.current === id) {
             const current = nodesRef.current[id];
             if (current) showTooltip(current, ev.clientX, ev.clientY);
@@ -673,7 +765,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
         };
         btn.onclick = (ev) => {
           ev.stopPropagation();
-          if (movedRef.current) return;
+          if (movedRef.current || suppressClickIdRef.current === id) return;
           hideTooltip();
           const now = Date.now();
           const isDoubleTap =
@@ -894,6 +986,34 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
         className="pointer-events-none fixed z-40 max-w-[240px] px-3 py-2 rounded-xl bg-[#040914]/95 border border-[#244275] shadow-[0_0_24px_rgba(37,99,235,0.28)] transition-opacity duration-150 opacity-0"
         style={{ left: -9999, top: -9999 }}
       />
+
+      {/* Temporary layout reset pill (only appears after dragging a node) */}
+      {tempMovedCount > 0 && (
+        <button
+          type="button"
+          onClick={() => {
+            tempOffsetsRef.current.clear();
+            setTempMovedCount(0);
+            const bases = basePositionsRef.current;
+            animNodesRef.current.forEach((an, id) => {
+              const b = bases[id];
+              if (!b || an.removing) return;
+              an.sx = an.x;
+              an.sy = an.y;
+              an.sScale = an.scale;
+              an.sOp = an.opacity;
+              an.tx = b.x;
+              an.ty = b.y;
+              an.tScale = 1;
+              an.tOp = 1;
+            });
+            animStartRef.current = performance.now();
+          }}
+          className="absolute top-3 left-3 z-20 px-3 py-1.5 rounded-full bg-[#050c1a]/95 border border-[#244275] hover:border-[#60a5fa] text-xs font-medium text-[#93c5fd] shadow-[0_0_18px_rgba(37,99,235,0.22)] cursor-pointer transition-all active:scale-95"
+        >
+          Reset moved ({tempMovedCount})
+        </button>
+      )}
     </div>
   );
 });
